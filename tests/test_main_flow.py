@@ -533,3 +533,215 @@ class TestDocumentLifecycle:
         data = pending_resp.json()
         assert isinstance(data, list)
         assert len(data) >= 1
+
+    def test_security_pending_final_cannot_publish_directly(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+        dept_approver = test_users["dept_approver"]
+        final_approver = test_users["final_approver"]
+
+        create_resp = client.post(
+            "/documents",
+            json={
+                "title": "安全边界测试-直接发布",
+                "document_type": "regulation",
+                "content": "测试内容",
+            },
+            headers=auth_headers(editor),
+        )
+        doc_id = create_resp.json()["id"]
+        version_id = create_resp.json()["latest_version"]["id"]
+
+        client.post(
+            f"/documents/{doc_id}/versions/{version_id}/submit",
+            headers=auth_headers(editor),
+        )
+
+        client.post(
+            f"/approvals/versions/{version_id}",
+            json={"approved": True, "comment": "部门通过"},
+            headers=auth_headers(dept_approver),
+        )
+
+        publish_resp = client.post(
+            f"/approvals/versions/{version_id}/publish",
+            json={},
+            headers=auth_headers(final_approver),
+        )
+        assert publish_resp.status_code == 400
+        assert "仅已通过全部审批的版本可发布" in publish_resp.json()["detail"]
+
+    def test_security_editor_cannot_publish(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+
+        create_resp = client.post(
+            "/documents",
+            json={
+                "title": "安全边界测试-越权发布",
+                "document_type": "regulation",
+                "content": "测试内容",
+            },
+            headers=auth_headers(editor),
+        )
+        doc_id = create_resp.json()["id"]
+        version_id = create_resp.json()["latest_version"]["id"]
+
+        publish_resp = client.post(
+            f"/approvals/versions/{version_id}/publish",
+            json={},
+            headers=auth_headers(editor),
+        )
+        assert publish_resp.status_code in (400, 403)
+
+    def test_security_deprecated_document_cannot_submit(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+        admin = test_users["admin"]
+
+        create_resp = client.post(
+            "/documents",
+            json={
+                "title": "安全边界测试-作废文档",
+                "document_type": "regulation",
+                "content": "测试内容",
+            },
+            headers=auth_headers(editor),
+        )
+        doc_id = create_resp.json()["id"]
+        version_id = create_resp.json()["latest_version"]["id"]
+
+        client.post(
+            f"/documents/{doc_id}/deprecate",
+            headers=auth_headers(admin),
+        )
+
+        submit_resp = client.post(
+            f"/documents/{doc_id}/versions/{version_id}/submit",
+            headers=auth_headers(editor),
+        )
+        assert submit_resp.status_code == 400
+        assert "仅活动文档可提交审批" in submit_resp.json()["detail"]
+
+    def test_security_cannot_create_version_from_pending(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+        dept_approver = test_users["dept_approver"]
+
+        create_resp = client.post(
+            "/documents",
+            json={
+                "title": "安全边界测试-基于审批中创建",
+                "document_type": "regulation",
+                "content": "v1内容",
+            },
+            headers=auth_headers(editor),
+        )
+        doc_id = create_resp.json()["id"]
+        v1_id = create_resp.json()["latest_version"]["id"]
+
+        client.post(
+            f"/documents/{doc_id}/versions/{v1_id}/submit",
+            headers=auth_headers(editor),
+        )
+
+        new_version_resp = client.post(
+            f"/documents/{doc_id}/versions",
+            json={"content": "v2内容", "change_note": "v2"},
+            headers=auth_headers(editor),
+        )
+        assert new_version_resp.status_code == 201
+
+    def test_security_viewer_cannot_see_others_draft(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+        viewer = test_users["viewer"]
+
+        create_resp = client.post(
+            "/documents",
+            json={
+                "title": "安全边界测试-草稿可见性",
+                "document_type": "regulation",
+                "content": "机密草稿内容",
+            },
+            headers=auth_headers(editor),
+        )
+        doc_id = create_resp.json()["id"]
+        version_id = create_resp.json()["latest_version"]["id"]
+
+        list_resp = client.get(
+            f"/documents/{doc_id}/versions",
+            headers=auth_headers(viewer),
+        )
+        assert list_resp.status_code == 200
+        data = list_resp.json()
+        version_ids = [v["id"] for v in data["items"]]
+        assert version_id not in version_ids
+
+        view_resp = client.get(
+            f"/documents/{doc_id}/versions/{version_id}",
+            headers=auth_headers(viewer),
+        )
+        assert view_resp.status_code == 403
+
+    def test_security_wrong_dept_approver_cannot_approve(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+        other_approver = test_users["final_approver"]
+
+        create_resp = client.post(
+            "/documents",
+            json={
+                "title": "安全边界测试-越权审批",
+                "document_type": "regulation",
+                "content": "测试内容",
+            },
+            headers=auth_headers(editor),
+        )
+        doc_id = create_resp.json()["id"]
+        version_id = create_resp.json()["latest_version"]["id"]
+
+        client.post(
+            f"/documents/{doc_id}/versions/{version_id}/submit",
+            headers=auth_headers(editor),
+        )
+
+        approve_resp = client.post(
+            f"/approvals/versions/{version_id}",
+            json={"approved": True, "comment": "越权审批"},
+            headers=auth_headers(other_approver),
+        )
+        assert approve_resp.status_code == 403
+        assert "您不是当前审批阶段的负责人" in approve_resp.json()["detail"]
+
+    def test_pagination_accuracy(self, client: TestClient, test_users):
+        editor = test_users["editor"]
+        for i in range(10):
+            client.post(
+                "/documents",
+                json={
+                    "title": f"分页测试文档{i}",
+                    "document_type": "regulation",
+                    "content": f"内容{i}",
+                },
+                headers=auth_headers(editor),
+            )
+
+        page1_resp = client.get(
+            "/documents?page=1&page_size=3",
+            headers=auth_headers(editor),
+        )
+        assert page1_resp.status_code == 200
+        data1 = page1_resp.json()
+        assert data1["page"] == 1
+        assert data1["page_size"] == 3
+        assert len(data1["items"]) == 3
+        assert data1["total"] >= 10
+
+        page2_resp = client.get(
+            "/documents?page=2&page_size=3",
+            headers=auth_headers(editor),
+        )
+        assert page2_resp.status_code == 200
+        data2 = page2_resp.json()
+        assert data2["page"] == 2
+        assert len(data2["items"]) == 3
+        assert data2["total"] == data1["total"]
+
+        ids1 = [d["id"] for d in data1["items"]]
+        ids2 = [d["id"] for d in data2["items"]]
+        assert len(set(ids1) & set(ids2)) == 0

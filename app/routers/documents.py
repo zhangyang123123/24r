@@ -35,6 +35,8 @@ def _build_document_summary(doc, current_user: User) -> schemas.DocumentSummary:
         id=doc.id,
         title=doc.title,
         description=doc.description,
+        document_type=doc.document_type,
+        status=doc.status,
         created_at=doc.created_at,
         updated_at=doc.updated_at,
         published_version=schemas.DocumentVersionSummary.model_validate(published) if published else None,
@@ -44,10 +46,11 @@ def _build_document_summary(doc, current_user: User) -> schemas.DocumentSummary:
 
 @router.get("", response_model=schemas.PaginatedResponse[schemas.DocumentSummary])
 def list_documents(
-    include_all: bool = Query(False, description="是否包含无已发布版本的文档及已作废文档"),
+    include_all: bool = Query(False, description="是否包含已作废文档"),
     title: Optional[str] = Query(None, description="按标题搜索（模糊匹配）"),
     created_by: Optional[int] = Query(None, description="按创建人 ID 筛选"),
     status: Optional[DocumentStatus] = Query(None, description="按文档状态筛选"),
+    document_type: Optional[DocumentType] = Query(None, description="按文档类型筛选"),
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     sort_by: str = Query("updated_at", description="排序字段"),
@@ -61,19 +64,13 @@ def list_documents(
         title=title,
         created_by=created_by,
         status=status,
+        document_type=document_type,
         page=page,
         page_size=page_size,
         sort_by=sort_by,
         sort_order=sort_order,
     )
-    items = []
-    for doc in docs:
-        summary = _build_document_summary(doc, current_user)
-        if not include_all and current_user.role == models.UserRole.USER:
-            if summary.published_version is None and summary.latest_version is None:
-                total -= 1
-                continue
-        items.append(summary)
+    items = [_build_document_summary(doc, current_user) for doc in docs]
     total_pages = (total + page_size - 1) // page_size
     return schemas.PaginatedResponse(
         items=items,

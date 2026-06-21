@@ -22,6 +22,7 @@ class DocumentService:
         title: Optional[str] = None,
         created_by: Optional[int] = None,
         status: Optional[DocumentStatus] = None,
+        document_type: Optional[DocumentType] = None,
         page: int = 1,
         page_size: int = 20,
         sort_by: str = "updated_at",
@@ -35,15 +36,21 @@ class DocumentService:
         if created_by:
             query = query.join(DocumentVersion).filter(DocumentVersion.created_by == created_by)
 
+        if document_type:
+            query = query.filter(Document.document_type == document_type)
+
         if status is not None:
             query = query.filter(Document.status == status)
         elif not include_all:
             query = query.filter(Document.status == DocumentStatus.ACTIVE)
 
-        if current_user.role == models.UserRole.USER and not include_all:
-            pass
+        valid_sort_columns = ["id", "title", "created_at", "updated_at"]
+        if sort_by not in valid_sort_columns:
+            raise HTTPException(status_code=400, detail=f"无效的排序字段: {sort_by}")
+        if sort_order not in ["asc", "desc"]:
+            raise HTTPException(status_code=400, detail=f"无效的排序方向: {sort_order}")
 
-        sort_column = getattr(Document, sort_by, Document.updated_at)
+        sort_column = getattr(Document, sort_by)
         if sort_order == "desc":
             query = query.order_by(sort_column.desc())
         else:
@@ -190,10 +197,12 @@ class VersionService:
         query = db.query(DocumentVersion).filter(DocumentVersion.document_id == document_id)
 
         if current_user.role == models.UserRole.USER:
+            allowed_statuses = (VersionStatus.PUBLISHED, VersionStatus.ARCHIVED)
             query = query.filter(
-                (DocumentVersion.status == VersionStatus.PUBLISHED)
-                | (DocumentVersion.status == VersionStatus.ARCHIVED)
-                | (DocumentVersion.created_by == current_user.id)
+                or_(
+                    DocumentVersion.status.in_(allowed_statuses),
+                    DocumentVersion.created_by == current_user.id,
+                )
             )
 
         if status:
@@ -208,7 +217,13 @@ class VersionService:
         if published_to:
             query = query.filter(DocumentVersion.published_at <= published_to)
 
-        sort_column = getattr(DocumentVersion, sort_by, DocumentVersion.version_number)
+        valid_sort_columns = ["id", "version_number", "status", "created_at", "published_at"]
+        if sort_by not in valid_sort_columns:
+            raise HTTPException(status_code=400, detail=f"无效的排序字段: {sort_by}")
+        if sort_order not in ["asc", "desc"]:
+            raise HTTPException(status_code=400, detail=f"无效的排序方向: {sort_order}")
+
+        sort_column = getattr(DocumentVersion, sort_by)
         if sort_order == "desc":
             query = query.order_by(sort_column.desc())
         else:
@@ -238,12 +253,23 @@ class VersionService:
         current_user: User,
         parent_version_id: Optional[int] = None,
     ) -> DocumentVersion:
-        DocumentService.get_document(db, document_id)
+        doc = DocumentService.get_document(db, document_id)
+
+        if doc.status != DocumentStatus.ACTIVE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文档状态为 {doc.status.value}，仅活动文档可创建新版本",
+            )
 
         if parent_version_id:
             parent = VersionService.get_version(db, parent_version_id)
             if parent.document_id != document_id:
                 raise HTTPException(status_code=400, detail="父版本不属于该文档")
+            if parent.status in (VersionStatus.PENDING_DEPT_APPROVAL, VersionStatus.PENDING_FINAL_APPROVAL):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"父版本状态为 {parent.status.value}，不能基于审批中版本创建新版本",
+                )
 
         new_version = DocumentVersion(
             document_id=document_id,
@@ -312,15 +338,34 @@ class VersionService:
         current_user: User,
     ) -> DocumentVersion:
         version = VersionService.get_version(db, version_id)
+
+        if version.document.status != DocumentStatus.ACTIVE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文档状态为 {version.document.status.value}，仅活动文档可提交审批",
+            )
+
         if version.status != VersionStatus.DRAFT:
             raise HTTPException(
                 status_code=400,
                 detail=f"当前状态为 {version.status.value}，仅草稿可提交审批",
             )
+
         if version.created_by != current_user.id and current_user.role != models.UserRole.ADMIN:
             raise HTTPException(status_code=403, detail="只能提交自己创建的草稿")
 
         flow = ApprovalFlowService.get_flow_by_type(db, version.document.document_type)
+
+        if flow.require_department_approval and not flow.department_approver_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文档类型 {version.document.document_type.value} 未配置部门审批人，无法提交",
+            )
+        if flow.require_final_approval and not flow.final_approver_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文档类型 {version.document.document_type.value} 未配置终审人，无法提交",
+            )
 
         if flow.require_department_approval:
             version.status = VersionStatus.PENDING_DEPT_APPROVAL
@@ -330,6 +375,7 @@ class VersionService:
             version.current_approval_stage = ApprovalStage.FINAL
         else:
             version.status = VersionStatus.APPROVED
+            version.current_approval_stage = None
 
         db.commit()
         db.refresh(version)
@@ -342,23 +388,35 @@ class VersionService:
         current_user: User,
     ) -> DocumentVersion:
         version = VersionService.get_version(db, version_id)
+
+        if version.document.status != DocumentStatus.ACTIVE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文档状态为 {version.document.status.value}，仅活动文档可撤回审批",
+            )
+
         if version.status not in (VersionStatus.PENDING_DEPT_APPROVAL, VersionStatus.PENDING_FINAL_APPROVAL):
             raise HTTPException(
                 status_code=400,
                 detail=f"当前状态为 {version.status.value}，仅审批中版本可撤回",
             )
+
         if version.created_by != current_user.id and current_user.role != models.UserRole.ADMIN:
             raise HTTPException(status_code=403, detail="只能撤回自己提交的审批")
 
+        current_stage = version.current_approval_stage
         existing_approvals = (
             db.query(Approval)
-            .filter(Approval.version_id == version_id)
+            .filter(
+                Approval.version_id == version_id,
+                Approval.stage == current_stage,
+            )
             .count()
         )
         if existing_approvals > 0:
             raise HTTPException(
                 status_code=400,
-                detail="已有审批人处理过该版本，无法撤回",
+                detail="当前审批阶段已有人处理，无法撤回",
             )
 
         version.status = VersionStatus.DRAFT
@@ -369,57 +427,67 @@ class VersionService:
 
     @staticmethod
     def list_pending_approvals(db: Session, current_user: User) -> List[DocumentVersion]:
-        query = db.query(DocumentVersion)
+        pending_statuses = [
+            VersionStatus.PENDING_DEPT_APPROVAL,
+            VersionStatus.PENDING_FINAL_APPROVAL,
+        ]
+
         if current_user.role == models.UserRole.ADMIN:
-            query = query.filter(
-                DocumentVersion.status.in_([
-                    VersionStatus.PENDING_DEPT_APPROVAL,
-                    VersionStatus.PENDING_FINAL_APPROVAL,
-                ])
-            )
-        else:
-            query = query.filter(
-                DocumentVersion.status.in_([
-                    VersionStatus.PENDING_DEPT_APPROVAL,
-                    VersionStatus.PENDING_FINAL_APPROVAL,
-                ])
-            )
-            dept_flows = (
-                db.query(ApprovalFlow)
-                .filter(ApprovalFlow.department_approver_id == current_user.id)
+            return (
+                db.query(DocumentVersion)
+                .filter(
+                    DocumentVersion.status.in_(pending_statuses),
+                    Document.status == DocumentStatus.ACTIVE,
+                )
+                .join(Document)
+                .order_by(DocumentVersion.created_at.asc())
                 .all()
             )
-            dept_types = [f.document_type for f in dept_flows]
 
-            final_flows = (
-                db.query(ApprovalFlow)
-                .filter(ApprovalFlow.final_approver_id == current_user.id)
-                .all()
+        dept_flows = (
+            db.query(ApprovalFlow)
+            .filter(ApprovalFlow.department_approver_id == current_user.id)
+            .all()
+        )
+        dept_types = [f.document_type for f in dept_flows]
+
+        final_flows = (
+            db.query(ApprovalFlow)
+            .filter(ApprovalFlow.final_approver_id == current_user.id)
+            .all()
+        )
+        final_types = [f.document_type for f in final_flows]
+
+        if not dept_types and not final_types:
+            return []
+
+        conditions = []
+        if dept_types:
+            conditions.append(
+                and_(
+                    DocumentVersion.status == VersionStatus.PENDING_DEPT_APPROVAL,
+                    Document.document_type.in_(dept_types),
+                )
             )
-            final_types = [f.document_type for f in final_flows]
-
-            if not dept_types and not final_types:
-                return []
-
-            from sqlalchemy import or_
-            conditions = []
-            if dept_types:
-                conditions.append(
-                    and_(
-                        DocumentVersion.status == VersionStatus.PENDING_DEPT_APPROVAL,
-                        Document.document_type.in_(dept_types),
-                    )
+        if final_types:
+            conditions.append(
+                and_(
+                    DocumentVersion.status == VersionStatus.PENDING_FINAL_APPROVAL,
+                    Document.document_type.in_(final_types),
                 )
-            if final_types:
-                conditions.append(
-                    and_(
-                        DocumentVersion.status == VersionStatus.PENDING_FINAL_APPROVAL,
-                        Document.document_type.in_(final_types),
-                    )
-                )
-            query = query.join(Document).filter(or_(*conditions))
+            )
 
-        return query.order_by(DocumentVersion.created_at.asc()).all()
+        return (
+            db.query(DocumentVersion)
+            .join(Document)
+            .filter(
+                DocumentVersion.status.in_(pending_statuses),
+                Document.status == DocumentStatus.ACTIVE,
+                or_(*conditions),
+            )
+            .order_by(DocumentVersion.created_at.asc())
+            .all()
+        )
 
     @staticmethod
     def _compute_diff(old_text: str, new_text: str) -> List[schemas.DiffLine]:
@@ -511,12 +579,29 @@ class VersionService:
         scheduled_publish_at: Optional[datetime] = None,
     ) -> DocumentVersion:
         version = VersionService.get_version(db, version_id)
-        if version.status not in (VersionStatus.APPROVED, VersionStatus.PUBLISHED):
-            if version.status != VersionStatus.PENDING_FINAL_APPROVAL:
+        if version.status == VersionStatus.PUBLISHED:
+            if scheduled_publish_at is None:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"当前状态为 {version.status.value}，无法发布",
+                    detail="该版本已发布，无需重复发布",
                 )
+
+        if version.status not in (VersionStatus.APPROVED, VersionStatus.PUBLISHED):
+            raise HTTPException(
+                status_code=400,
+                detail=f"当前状态为 {version.status.value}，仅已通过全部审批的版本可发布",
+            )
+
+        flow = ApprovalFlowService.get_flow_by_type(db, version.document.document_type)
+        is_approver = (
+            current_user.role == models.UserRole.ADMIN
+            or flow.final_approver_id == current_user.id
+        )
+        if not is_approver:
+            raise HTTPException(
+                status_code=403,
+                detail="仅终审人或管理员可执行发布操作",
+            )
 
         if scheduled_publish_at and scheduled_publish_at <= datetime.utcnow():
             raise HTTPException(status_code=400, detail="定时发布时间必须晚于当前时间")
@@ -575,15 +660,18 @@ class VersionService:
 class ApprovalService:
     @staticmethod
     def _can_approve_stage(db: Session, version: DocumentVersion, approver: User, stage: ApprovalStage) -> bool:
-        if approver.role == models.UserRole.ADMIN:
-            return True
-
         flow = ApprovalFlowService.get_flow_by_type(db, version.document.document_type)
 
         if stage == ApprovalStage.DEPARTMENT:
-            return flow.department_approver_id == approver.id
+            return (
+                approver.role == models.UserRole.ADMIN
+                or flow.department_approver_id == approver.id
+            )
         elif stage == ApprovalStage.FINAL:
-            return flow.final_approver_id == approver.id
+            return (
+                approver.role == models.UserRole.ADMIN
+                or flow.final_approver_id == approver.id
+            )
         return False
 
     @staticmethod
@@ -595,6 +683,12 @@ class ApprovalService:
     ) -> DocumentVersion:
         version = VersionService.get_version(db, version_id)
 
+        if version.document.status != DocumentStatus.ACTIVE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"文档状态为 {version.document.status.value}，仅活动文档可审批",
+            )
+
         if version.status not in (VersionStatus.PENDING_DEPT_APPROVAL, VersionStatus.PENDING_FINAL_APPROVAL):
             raise HTTPException(
                 status_code=400,
@@ -602,6 +696,35 @@ class ApprovalService:
             )
 
         current_stage = version.current_approval_stage
+        if not current_stage:
+            raise HTTPException(
+                status_code=400,
+                detail="版本状态异常：审批中版本未设置审批阶段",
+            )
+
+        expected_status = (
+            VersionStatus.PENDING_DEPT_APPROVAL
+            if current_stage == ApprovalStage.DEPARTMENT
+            else VersionStatus.PENDING_FINAL_APPROVAL
+        )
+        if version.status != expected_status:
+            raise HTTPException(
+                status_code=400,
+                detail=f"版本状态与审批阶段不一致：状态 {version.status.value}，阶段 {current_stage.value}",
+            )
+
+        flow = ApprovalFlowService.get_flow_by_type(db, version.document.document_type)
+        if current_stage == ApprovalStage.DEPARTMENT and not flow.require_department_approval:
+            raise HTTPException(
+                status_code=400,
+                detail=f"该文档类型不需要部门审批，当前审批阶段异常",
+            )
+        if current_stage == ApprovalStage.FINAL and not flow.require_final_approval:
+            raise HTTPException(
+                status_code=400,
+                detail=f"该文档类型不需要终审，当前审批阶段异常",
+            )
+
         if not ApprovalService._can_approve_stage(db, version, approver, current_stage):
             raise HTTPException(
                 status_code=403,
@@ -635,10 +758,13 @@ class ApprovalService:
             db.refresh(version)
             return version
 
-        flow = ApprovalFlowService.get_flow_by_type(db, version.document.document_type)
-
         if current_stage == ApprovalStage.DEPARTMENT:
             if flow.require_final_approval:
+                if not flow.final_approver_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="未配置终审人，无法进入终审阶段",
+                    )
                 version.status = VersionStatus.PENDING_FINAL_APPROVAL
                 version.current_approval_stage = ApprovalStage.FINAL
             else:
